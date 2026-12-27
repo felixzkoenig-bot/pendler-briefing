@@ -223,7 +223,7 @@ function render(){
     html += '<div class="row' + (x === letzte ? ' letzte' : '') + '">'
           + '<span class="time">' + x.abf + '</span>'
           + '<span class="mitte">' + (x === letzte ? '<b class="titel">' + terminTxt + '</b>' : '')
-          + '<span class="vm"><span class="badge ' + cls + '">' + x.linie + '</span><span class="ziel">' + esc(x.ziel) + '</span></span>'
+          + '<span class="vm"><span class="badge ' + cls + '">' + x.linie + '</span><span class="ziel">' + esc(x.ziel) + ' <small class="ab">ab ' + esc(x.halt.replace("München, ", "")) + '</small></span></span>'
           + (termin && x.ank !== null && x.ank <= tMin ? '<span class="verb">' + umstieg(x) + '</span>' : '')
           + '</span>'
           + '<span class="go">' + losTxt + '</span>'
