@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pendler-Briefing – Prototyp (fiktive Daten)</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; padding:12px; font-family: Arial, Helvetica, sans-serif; background:#f2f4f7; color:#000; }
+  .wrap { max-width:1000px; margin:0 auto; }
+
+  .board { background:#fff; border:2px solid #00355c; border-radius:6px; overflow:hidden; }
+  .head { background:#c0d101; color:#000; padding:10px 14px; display:flex; justify-content:space-between; align-items:center; }
+  .head b { font-size:20px; }
+  .head small { font-size:13px; }
+  .colhead, .row { display:grid; grid-template-columns: 80px 1fr 150px 130px; gap:8px; align-items:center; padding:9px 14px; border-bottom:1px solid #e3e7ee; }
+  .colhead { font-size:13px; color:#fff; background:#00355c; }
+  .row { font-size:16px; color:#000; }
+  .row:last-child { border-bottom:none; }
+  .row.letzte { outline:3px solid #d40000; outline-offset:-3px; }
+  .time { font-weight:700; }
+  .vm { display:flex; gap:8px; align-items:center; min-width:0; }
+  .badge { font-weight:700; color:#fff; border-radius:4px; text-align:center; font-size:13px; padding:3px 8px; min-width:50px; flex-shrink:0; }
+  .sbahn { background:#00a36c; }
+  .bus { background:#1d4ed8; }
+  .tram { background:#d8232a; }
+  .ubahn { background:#003d7a; }
+  .zug { background:#555; }
+  .mini { display:inline-block; font-size:12px; padding:1px 6px; min-width:30px; }
+  .mitte { min-width:0; }
+  .titel { display:block; margin-bottom:4px; }
+  .verb { display:block; font-size:13px; color:#444; margin-top:4px; line-height:1.7; }
+  .ziel { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .go { font-weight:700; background:#fff3b0; border-radius:6px; padding:4px 8px; text-align:center; }
+  .wx { font-size:16px; font-weight:700; text-align:center; }
+  .fake { font-size:11px; color:#555; margin-top:12px; }
+  /* Handy: schmalere Spalten */
+  @media (max-width:640px) {
+    body { padding:6px; }
+    .colhead, .row { grid-template-columns: 44px minmax(0,1fr) 58px 58px; gap:6px; padding:8px; }
+    .colhead { font-size:11px; }
+    .row { font-size:14px; }
+    .head { padding:8px; }
+    .head b { font-size:18px; }
+    .head small { font-size:11px; }
+    .vm { gap:6px; }
+    .badge { min-width:38px; padding:3px 5px; font-size:12px; }
+    .mini { min-width:26px; padding:1px 5px; font-size:11px; }
+    .ziel { white-space:normal; }
+    .verb { font-size:12px; }
+    .go { font-size:13px; padding:4px 2px; }
+    .wx { font-size:13px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div>
+    <div class="board">
+      <div class="head"><b>Abfahrten</b><small id="stand"></small><small class="legend">ab Spiegelbergstraße oder ab Allach</small></div>
+      <div class="colhead"><span>Zeit</span><span>Verkehrsmittel &amp; Richtung</span><span>Aufbrechen in [min]</span><span>Wetter</span></div>
+      <div id="rows"></div>
+    </div>
+    <div class="fake">Abfahrten: Soll-Fahrplan (MVV, CC-BY), keine Echtzeit. Abfahrten können früher oder später kommen. Uhrzeit live. Wetter: <span id="wxquelle">wird geladen</span>. <span id="ki"></span></div>
+  </div>
+</div>
+
+<script>
+var SHEET_ID = "13evnc9OiMeupqRORAr4JExy4qddEd-hbCvZHx9bUgCY";
+// Minuten bis zur Haltestelle (zu Fuß bzw. mit dem Rad)
+var WALK = { "München, Spiegelbergstraße": 3, "München, Allach": 10 };
+// Koordinaten für das Wetter: Start = Spiegelbergstraße, Ziel = Uni (Lothstraße)
+var PLACES = {
+  start: { lat: 48.1980, lon: 11.4675 },
+  ziel:  { lat: 48.1542, lon: 11.5538 }
+};
+var DATA = [];
+var STATUS = "laden"; // laden, ok, fehler
+var loadedDay = "";
+var WX = null; // { regen: true/false, temp: number, quelle: text }
+var WXFEHLER = false;
+
+function pad(n){ return (n < 10 ? "0" : "") + n; }
+function nowDate(){ return new Date(); }
+function nowMin(){ var d = nowDate(); return d.getHours()*60 + d.getMinutes(); }
+function toMin(hhmm){ var p = hhmm.split(":"); return parseInt(p[0],10)*60 + parseInt(p[1],10); }
+function fmt(n){ return n.toFixed(1).replace(".", ","); }
+function cellText(c){ return c ? (c.f !== undefined && c.f !== null ? String(c.f) : String(c.v)) : ""; }
+
+function dayKey(d){ return d.getFullYear() + "-" + pad(d.getMonth()+1) + "-" + pad(d.getDate()); }
+
+// Ankunft an der Uni in Minuten seit heute 0 Uhr, null wenn die Fahrt nicht zur Uni führt
+function ankunft(t, plus){ var m = /(\d+)/.exec(t); return m ? parseInt(m[1],10) + plus : null; }
+function esc(t){ return String(t).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+function uhr(m){ m = m % 1440; return pad(Math.floor(m/60)) + ":" + pad(m % 60); }
+
+// Kurzform: "Westfriedhof 21:38 [21] Berg am Laim; Ankunft 21:47"
+function umstieg(x){
+  return x.verb.split(" | ").map(function(t){
+    var m = /^(.+?): umsteigen in (.+?) Richtung (.+), (\d\d:\d\d) Uhr(?: ab (.+))?$/.exec(t);
+    if (!m) return esc(t.replace(": aussteigen,", ","));
+    var art = m[2].indexOf("Tram ") === 0 ? "tram" : m[2].indexOf("Bus ") === 0 ? "bus" : m[2].charAt(0) === "U" ? "ubahn" : /^S\d/.test(m[2]) ? "sbahn" : "zug";
+    return esc(m[1]) + (m[5] ? ", zu Fuß " + esc(m[5]) : "") + " " + m[4] + ' <span class="badge mini ' + art + '">' + esc(m[2].replace(/^(Tram|Bus) /, "")) + "</span> " + esc(m[3]);
+  }).join("<br>") + "; Ankunft " + uhr(x.ank);
+}
+
+function gvizDone(resp){
+  if (!resp || resp.status === "error" || !resp.table) { STATUS = "fehler"; render(); return; }
+  DATA = (resp.table.rows || []).map(function(r){
+    var tag = cellText(r.c[0]).replace("Tag ","");
+    var abf = cellText(r.c[2]).slice(0,5);
+    return { halt: cellText(r.c[1]), abf: abf, linie: cellText(r.c[3]).replace("Linie ",""), ziel: cellText(r.c[4]), verb: cellText(r.c[5]), ank: ankunft(cellText(r.c[6]), tag === loadedDay ? 0 : 1440),
+             min: toMin(abf) + (tag === loadedDay ? 0 : 1440) };   // Fahrten von morgen zählen ab Mitternacht weiter
+  });
+  STATUS = "ok";
+  render();
+}
+
+// Abfahrten für heute und morgen aus der Tabelle laden (öffentlich lesbar)
+function loadDepartures(){
+  var d = nowDate();
+  loadedDay = dayKey(d);
+  var next = dayKey(new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1));
+  var q = "select * where A = 'Tag " + loadedDay + "' or A = 'Tag " + next + "'";
+  var s = document.createElement("script");
+  s.src = "https://docs.google.com/spreadsheets/d/" + SHEET_ID + "/gviz/tq?headers=1&tqx=out:json;responseHandler:gvizDone&tq=" + encodeURIComponent(q);
+  s.onload = function(){ s.remove(); };
+  s.onerror = function(){ STATUS = "fehler"; s.remove(); render(); };
+  document.body.appendChild(s);
+}
+
+// Wetter und Schirm-Regel kommen von Make. Nur wenn Make nicht antwortet, fragt die Seite Open-Meteo direkt.
+var MAKE_URL = "https://hook.eu1.make.com/a6th4pe4dw48y8qrrnumbq1ls86f9upz";
+
+// Termine aus dem Testkalender: Startzeit und Titel
+function termine(j){
+  var titel = String(j.titel || "").split("||");
+  return String(j.termine || "").split(",").map(function(t,i){ return { zeit: new Date(t), ok: t.indexOf("T") > 0, titel: (titel[i] || "Termin").trim() }; })
+    .filter(function(x){ return x.ok && !isNaN(x.zeit); });
+}
+
+function weatherFromMake(){
+  var b = new URLSearchParams();
+  b.append("start[lat]", PLACES.start.lat); b.append("start[lon]", PLACES.start.lon);
+  b.append("ziel[lat]", PLACES.ziel.lat);   b.append("ziel[lon]", PLACES.ziel.lon);
+  var stop = new AbortController();
+  var t = setTimeout(function(){ stop.abort(); }, 20000);
+  return fetch(MAKE_URL, { method: "POST", body: b, signal: stop.signal })
+    .then(function(r){ if (!r.ok) throw new Error("Make " + r.status); return r.json(); })
+    .then(function(j){
+      if (typeof j.temperatur !== "number" || (j.schirm !== "Schirm mitnehmen" && j.schirm !== "kein Schirm")) throw new Error("Antwort unvollständig");
+      // KI-Prüfung aus Make: "OK | Satz" oder "WARNUNG | Satz". Leer, solange sie in Make ausgeschaltet ist.
+      var m = /^\s*(OK|WARNUNG)\s*\|\s*(.+)$/.exec(j.pruefung || "");
+      return { regen: j.schirm === "Schirm mitnehmen", temp: j.temperatur, quelle: "Open-Meteo",
+               termine: termine(j),
+               warnung: !!m && m[1] === "WARNUNG", satz: m ? m[2].trim() : "" };
+    })
+    .finally(function(){ clearTimeout(t); });
+}
+
+// Ersatzweg mit derselben Regel: höchste Regenwahrscheinlichkeit des Tages ab 50 %, kleinere Temperatur
+function weatherDirect(){
+  function get(p){
+    var url = "https://api.open-meteo.com/v1/forecast?latitude=" + p.lat + "&longitude=" + p.lon
+            + "&daily=precipitation_probability_max&current=temperature_2m&timezone=Europe%2FBerlin&forecast_days=1";
+    return fetch(url).then(function(r){ if (!r.ok) throw new Error("Wetter " + r.status); return r.json(); });
+  }
+  return Promise.all([get(PLACES.start), get(PLACES.ziel)]).then(function(v){
+    return {
+      regen: Math.max(v[0].daily.precipitation_probability_max[0], v[1].daily.precipitation_probability_max[0]) >= 50,
+      temp: Math.min(v[0].current.temperature_2m, v[1].current.temperature_2m),
+      quelle: "Open-Meteo"
+    };
+  });
+}
+
+function loadWeather(){
+  weatherFromMake().catch(weatherDirect)
+    .then(function(w){ WX = w; render(); })
+    .catch(function(){ WX = null; WXFEHLER = true; render(); });
+}
+
+function render(){
+  var n = nowMin();
+  var d = nowDate();
+  document.getElementById("stand").textContent = "aktualisiert am " + pad(d.getDate()) + "." + pad(d.getMonth()+1) + "." + pad(d.getFullYear() % 100) + " um " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+
+  document.getElementById("wxquelle").textContent = WX ? WX.quelle : (WXFEHLER ? "nicht verfügbar" : "wird geladen");
+
+  document.getElementById("ki").textContent = !WX ? "" : WX.warnung ? "KI meldet: Wetterdaten nicht plausibel." : WX.satz ? "KI bestätigt: Wetterdaten plausibel." : "KI-Prüfung nicht verfügbar.";
+
+  var list = DATA.filter(function(x){
+      return WALK[x.halt] !== undefined && x.min - WALK[x.halt] >= n;
+    })
+    .sort(function(a,b){ return a.min - b.min; });
+
+  // Nächster Termin heute oder morgen: letzte Abfahrt suchen, die pünktlich an der Uni ist
+  var morgen = dayKey(new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1));
+  var termin = WX && WX.termine ? WX.termine.filter(function(t){ return t.zeit > d && (dayKey(t.zeit) === dayKey(d) || dayKey(t.zeit) === morgen); })
+    .sort(function(a,b){ return a.zeit - b.zeit; })[0] : null;
+  var letzte = null, terminTxt = "";
+  if (termin) {
+    var heute = dayKey(termin.zeit) === dayKey(d);
+    var tMin = termin.zeit.getHours()*60 + termin.zeit.getMinutes() + (heute ? 0 : 1440);
+    terminTxt = esc(termin.titel) + ", " + (heute ? "" : "morgen ") + uhr(tMin) + " Uhr";
+    list.forEach(function(x){ if (x.ank !== null && x.ank <= tMin) letzte = x; });
+  }
+
+  // Immer 8 Zeilen. Liegt die letzte passende Abfahrt weiter weg, steht sie in der achten Zeile.
+  var alle = list;
+  list = alle.slice(0,8);
+  if (letzte && list.indexOf(letzte) < 0) list = alle.slice(0,7).concat([letzte]);
+
+
+  var html = "";
+  if (termin && !letzte && list.length) html += '<div class="row letzte"><span></span><span class="vm"><span><b>' + terminTxt + '</b><br>nicht mehr pünktlich erreichbar</span></span><span></span><span></span></div>';
+  list.forEach(function(x){
+    var cls = x.linie.indexOf("S") === 0 ? "sbahn" : "bus";
+    var los = x.min - WALK[x.halt] - n;
+    var losTxt = los <= 0 ? "jetzt" : los + " Min";
+    var wxTxt = WX && WX.warnung ? "–" : WX ? (WX.regen ? "☂ " : '<s style="color:#777">☂</s> ') + fmt(WX.temp) + " °C" : (WXFEHLER ? "–" : "…");
+    html += '<div class="row' + (x === letzte ? ' letzte' : '') + '">'
+          + '<span class="time">' + x.abf + '</span>'
+          + '<span class="mitte">' + (x === letzte ? '<b class="titel">' + terminTxt + '</b>' : '')
+          + '<span class="vm"><span class="badge ' + cls + '">' + x.linie + '</span><span class="ziel">' + esc(x.ziel) + '</span></span>'
+          + (termin && x.ank !== null && x.ank <= tMin ? '<span class="verb">' + umstieg(x) + '</span>' : '')
+          + '</span>'
+          + '<span class="go">' + losTxt + '</span>'
+          + '<span class="wx">' + wxTxt + '</span>'
+          + '</div>';
+  });
+  if (!list.length) {
+    var msg = STATUS === "laden" ? "Abfahrten werden geladen …"
+            : STATUS === "fehler" ? "Abfahrten nicht erreichbar, bitte Abfahrtstafel prüfen."
+            : "Für diesen Tag liegen keine Fahrplandaten vor (Tabelle gilt bis 28.02.2027).";
+    html = '<div style="padding:12px 14px">' + msg + '</div>';
+  }
+  document.getElementById("rows").innerHTML = html;
+}
+
+loadDepartures();
+loadWeather();
+render();
+setInterval(function(){
+  if (dayKey(nowDate()) !== loadedDay || STATUS === "fehler") loadDepartures();   // nach Mitternacht oder nach einem Fehler neu laden
+  render();
+}, 30000);
+</script>
+</body>
+</html>
